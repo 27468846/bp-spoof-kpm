@@ -79,5 +79,7 @@ int stealth_ext_install(void);
 void stealth_ext_uninstall(void);
 void stealth_ext_set(int on);
 int stealth_ext_state(void);
+void stealth_ext_set_maps(int on);
+int stealth_ext_maps_state(void);
 
 #endif

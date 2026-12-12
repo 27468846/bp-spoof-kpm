@@ -43,7 +43,8 @@ static const char se_file_pat[][SE_PAT_W] = {
 static const char se_maps_pat[][SE_PAT_W] = { "/maps", "/smaps" };
 #define SE_MAPS_N 2
 
-static int g_se_on;
+static int g_se_level;   /* 0 关 / 1 基础 */
+static int g_maps_hooked;
 static u8 g_maps_fd[SE_FD_MAX];
 
 static int se_slen(const char *s)
@@ -122,10 +123,12 @@ static void se_open_before(hook_fargs4_t *args, void *udata)
 
     (void)udata;
     args->local.data0 = 0;
-    if (!g_se_on) return;
+    if (!g_se_level) return;
 
     up = (const char __user *)syscall_argn(args, 1);
     if (!up) return;
+    /* 先取 1 字节判首字符，省掉绝大多数相对路径的整串拷贝 */
+    if (g_bp_ops.copy_from_user(kbuf, up, 1) || kbuf[0] != '/') return;
     n = (long)g_bp_ops.copy_from_user(kbuf, up, sizeof(kbuf) - 1);
     if (n <= 0) return;
     kbuf[n] = 0;
@@ -136,7 +139,8 @@ static void se_open_before(hook_fargs4_t *args, void *udata)
         return;
     }
 
-    if (kbuf[0] == '/' && !memcmp(kbuf, "/proc/", 6) && se_scan(kbuf, (int)n, se_maps_pat, SE_MAPS_N))
+    if (g_maps_hooked && !memcmp(kbuf, "/proc/", 6) &&
+        se_scan(kbuf, (int)n, se_maps_pat, SE_MAPS_N))
         args->local.data0 = 1;
 }
 
@@ -171,7 +175,7 @@ static void se_read_after(hook_fargs4_t *args, void *udata)
     char __user *buf;
 
     (void)udata;
-    if (!g_se_on) return;
+    if (!g_maps_hooked) return;
     fd = (long)syscall_argn(args, 0);
     if (fd < 0 || fd >= SE_FD_MAX || !g_maps_fd[fd]) return;
     n = (long)args->ret;
@@ -190,10 +194,11 @@ static void se_path_before(hook_fargs4_t *args, void *udata)
     long n;
 
     (void)udata;
-    if (!g_se_on || bp_caller_allowed()) return;
+    if (!g_se_level || bp_caller_allowed()) return;
 
     up = (const char __user *)syscall_argn(args, 1);
     if (!up) return;
+    if (g_bp_ops.copy_from_user(kbuf, up, 1) || kbuf[0] != '/') return;
     n = (long)g_bp_ops.copy_from_user(kbuf, up, sizeof(kbuf) - 1);
     if (n <= 0) return;
     kbuf[n] = 0;
@@ -215,10 +220,11 @@ static void se_inotify_before(hook_fargs4_t *args, void *udata)
     long n;
 
     (void)udata;
-    if (!g_se_on) return;
+    if (!g_se_level) return;
 
     up = (const char __user *)syscall_argn(args, 1);
     if (!up) return;
+    if (g_bp_ops.copy_from_user(kbuf, up, 1) || kbuf[0] != '/') return;
     n = (long)g_bp_ops.copy_from_user(kbuf, up, sizeof(kbuf) - 1);
     if (n <= 0) return;
     kbuf[n] = 0;
@@ -233,16 +239,9 @@ static void se_inotify_before(hook_fargs4_t *args, void *udata)
 
 /* ---------------- 安装 ---------------- */
 
-int stealth_ext_install(void)
+static void se_install_base(void)
 {
-    int i;
-
-    for (i = 0; i < SE_FD_MAX; i++) g_maps_fd[i] = 0;
-
     hook_syscalln(__NR_openat, 4, (void *)se_open_before, (void *)se_open_after, 0);
-    hook_syscalln(__NR_close, 3, (void *)se_close_before, 0, 0);
-    hook_syscalln(__NR_read, 3, (void *)se_noop, (void *)se_read_after, 0);
-    hook_syscalln(__NR_pread64, 4, (void *)se_noop, (void *)se_read_after, 0);
 
     hook_syscalln(__NR_faccessat, 3, (void *)se_path_before, 0, 0);
     hook_syscalln(__NR_faccessat2, 4, (void *)se_path_before, 0, 0);
@@ -251,20 +250,11 @@ int stealth_ext_install(void)
     hook_syscalln(__NR_readlinkat, 4, (void *)se_path_before, 0, 0);
 
     hook_syscalln(__NR_inotify_add_watch, 3, (void *)se_inotify_before, 0, 0);
-
-    g_se_on = 1;
-    logki("bp-spoof: stealth_ext installed\n");
-    return 0;
 }
 
-void stealth_ext_uninstall(void)
+static void se_uninstall_base(void)
 {
-    g_se_on = 0;
-
     unhook_syscalln(__NR_openat, (void *)se_open_before, (void *)se_open_after);
-    unhook_syscalln(__NR_close, (void *)se_close_before, 0);
-    unhook_syscalln(__NR_read, (void *)se_noop, (void *)se_read_after);
-    unhook_syscalln(__NR_pread64, (void *)se_noop, (void *)se_read_after);
 
     unhook_syscalln(__NR_faccessat, (void *)se_path_before, 0);
     unhook_syscalln(__NR_faccessat2, (void *)se_path_before, 0);
@@ -275,12 +265,75 @@ void stealth_ext_uninstall(void)
     unhook_syscalln(__NR_inotify_add_watch, (void *)se_inotify_before, 0);
 }
 
+/* close / read / pread64 是全局热路径，只在 level 2（maps 抹白）时挂 */
+static void se_install_maps(void)
+{
+    int i;
+
+    if (g_maps_hooked) return;
+    for (i = 0; i < SE_FD_MAX; i++) g_maps_fd[i] = 0;
+
+    hook_syscalln(__NR_close, 3, (void *)se_close_before, 0, 0);
+    hook_syscalln(__NR_read, 3, (void *)se_noop, (void *)se_read_after, 0);
+    hook_syscalln(__NR_pread64, 4, (void *)se_noop, (void *)se_read_after, 0);
+    g_maps_hooked = 1;
+}
+
+static void se_uninstall_maps(void)
+{
+    int i;
+
+    if (!g_maps_hooked) return;
+    unhook_syscalln(__NR_close, (void *)se_close_before, 0);
+    unhook_syscalln(__NR_read, (void *)se_noop, (void *)se_read_after);
+    unhook_syscalln(__NR_pread64, (void *)se_noop, (void *)se_read_after);
+    for (i = 0; i < SE_FD_MAX; i++) g_maps_fd[i] = 0;
+    g_maps_hooked = 0;
+}
+
+int stealth_ext_install(void)
+{
+    se_install_base();
+    g_se_level = 1;
+    logki("bp-spoof: stealth_ext base installed (level 1)\n");
+    return 0;
+}
+
+void stealth_ext_uninstall(void)
+{
+    g_se_level = 0;
+    se_uninstall_maps();
+    se_uninstall_base();
+}
+
 void stealth_ext_set(int on)
 {
-    g_se_on = on ? 1 : 0;
+    on = on ? 1 : 0;
+
+    if (on && g_se_level == 0) {
+        se_install_base();
+    } else if (!on && g_se_level) {
+        se_uninstall_maps();
+        se_uninstall_base();
+    }
+    g_se_level = on;
+}
+
+void stealth_ext_set_maps(int on)
+{
+    if (on) {
+        if (g_se_level) se_install_maps();
+    } else {
+        se_uninstall_maps();
+    }
+}
+
+int stealth_ext_maps_state(void)
+{
+    return g_maps_hooked;
 }
 
 int stealth_ext_state(void)
 {
-    return g_se_on;
+    return g_se_level;
 }

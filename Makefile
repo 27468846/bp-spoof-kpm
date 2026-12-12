@@ -32,8 +32,6 @@ all: $(MODULE_NAME).kpm
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # .kpm must stay an ELF relocatable (ET_REL); objcopy -O binary breaks the loader
-# -fno-builtin / -fno-tree-loop-distribute-patterns: 阻止 GCC 把数组拷贝循环改写成
-# memcpy/memset，否则会产生 R_AARCH64_CALL26 到内核符号，加载时 ±128MB 溢出 -> -ENOEXEC
 $(MODULE_NAME).kpm: $(OBJS)
 	$(CC) -r -o $@ $^
 	@echo "==== KPM built: $(MODULE_NAME).kpm ===="
