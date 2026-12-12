@@ -8,15 +8,16 @@
 #include "bp_spoof.h"
 
 KPM_NAME("bp-spoof");
-KPM_VERSION("1.2.0");
+KPM_VERSION("1.3.0");
 KPM_LICENSE("GPL");
 KPM_AUTHOR("xlin");
-KPM_DESCRIPTION("Hardware breakpoint spoof layer for xiaojianbang-stealth-hook");
+KPM_DESCRIPTION("Debug + maps + path + inotify stealth layer against in-process ACE scans");
 
 static int target_pid;
 static u64 target_addr;
 static int scope_explicit;
 static int tracer_explicit = -1;
+static int stealth_pending = 1;
 
 static u64 parse_num(const char *s, int base)
 {
@@ -72,6 +73,9 @@ static void parse_args(const char *args)
             bp_set_scope((int)parse_num(p + off, 10));
             scope_explicit = 1;
             p += off;
+        } else if (token_eq(p, "hide=", &off)) {
+            stealth_pending = (int)parse_num(p + off, 10);
+            p += off;
         } else if (token_eq(p, "tracer=", &off)) {
             tracer_explicit = (int)parse_num(p + off, 10);
             p += off;
@@ -101,6 +105,7 @@ static long bp_spoof_module_init(const char *args, const char *event, void *__us
     ptrace_spoof_install();
     perf_spoof_install();
     tracer_hide_install();
+    if (stealth_pending) stealth_ext_install();
 
     if (target_pid && target_addr) {
         rc = hwbp_install(target_pid, target_addr);
@@ -115,13 +120,15 @@ static long bp_spoof_ctl0(const char *ctl_args, char *__user out_msg, int outlen
     char buf[128];
     int n;
 
-    (void)ctl_args;
+    if (ctl_args && ctl_args[0] == 'h' && ctl_args[5] == '=') {
+        int on = ctl_args[6] == '0' ? 0 : 1;
+        stealth_ext_set(on);
+    }
 
     n = snprintf(buf, sizeof(buf),
-                 "brps=%d wrps=%d dbgver=%d brk_info=0x%x wat_info=0x%x scope=%d allow=%d",
+                 "brps=%d wrps=%d dbgver=%d scope=%d allow=%d hide=%d",
                  g_n_brps, g_n_wrps, g_dbg_ver,
-                 (g_dbg_ver << 8) | g_n_brps, (g_dbg_ver << 8) | g_n_wrps,
-                 g_scope_pid, g_allow_cnt);
+                 g_scope_pid, g_allow_cnt, stealth_ext_state());
 
     if (n > 0 && g_bp_ops.copy_to_user && outlen > 0) {
         int len = n < outlen ? n : outlen;
@@ -133,6 +140,7 @@ static long bp_spoof_ctl0(const char *ctl_args, char *__user out_msg, int outlen
 static long bp_spoof_exit(void *__user reserved)
 {
     (void)reserved;
+    stealth_ext_uninstall();
     tracer_hide_uninstall();
     ptrace_spoof_uninstall();
     perf_spoof_uninstall();
