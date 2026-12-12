@@ -8,16 +8,21 @@
 #include "bp_spoof.h"
 
 KPM_NAME("bp-spoof");
-KPM_VERSION("1.3.0");
+KPM_VERSION("1.3.2");
 KPM_LICENSE("GPL");
 KPM_AUTHOR("xlin");
-KPM_DESCRIPTION("Debug + maps + path + inotify stealth layer against in-process ACE scans");
+KPM_DESCRIPTION("TracerPid-only stealth; syscall hooks opt-in via ptrace=/perf=/hide=");
 
 static int target_pid;
 static u64 target_addr;
 static int scope_explicit;
 static int tracer_explicit = -1;
-static int stealth_pending = 1;
+static int stealth_pending;
+static int maps_pending;
+static int ptrace_pending;
+static int perf_pending;
+static int ptrace_on;
+static int perf_on;
 
 static u64 parse_num(const char *s, int base)
 {
@@ -48,6 +53,28 @@ static int token_eq(const char *p, const char *key, int *out_off)
     return 1;
 }
 
+static void ptrace_switch(int on)
+{
+    if (on && !ptrace_on) {
+        ptrace_spoof_install();
+        ptrace_on = 1;
+    } else if (!on && ptrace_on) {
+        ptrace_spoof_uninstall();
+        ptrace_on = 0;
+    }
+}
+
+static void perf_switch(int on)
+{
+    if (on && !perf_on) {
+        perf_spoof_install();
+        perf_on = 1;
+    } else if (!on && perf_on) {
+        perf_spoof_uninstall();
+        perf_on = 0;
+    }
+}
+
 static void parse_args(const char *args)
 {
     const char *p = args;
@@ -73,8 +100,17 @@ static void parse_args(const char *args)
             bp_set_scope((int)parse_num(p + off, 10));
             scope_explicit = 1;
             p += off;
+        } else if (token_eq(p, "maps=", &off)) {
+            maps_pending = (int)parse_num(p + off, 10);
+            p += off;
         } else if (token_eq(p, "hide=", &off)) {
             stealth_pending = (int)parse_num(p + off, 10);
+            p += off;
+        } else if (token_eq(p, "ptrace=", &off)) {
+            ptrace_pending = (int)parse_num(p + off, 10);
+            p += off;
+        } else if (token_eq(p, "perf=", &off)) {
+            perf_pending = (int)parse_num(p + off, 10);
             p += off;
         } else if (token_eq(p, "tracer=", &off)) {
             tracer_explicit = (int)parse_num(p + off, 10);
@@ -99,13 +135,16 @@ static long bp_spoof_module_init(const char *args, const char *event, void *__us
 
     if (!scope_explicit && target_pid) bp_set_scope(target_pid);
     tracer_hide_set(tracer_explicit >= 0 ? tracer_explicit : (g_scope_pid ? 1 : 0));
-    logki("bp-spoof: scope=%d allow_cnt=%d allow0=%d tracer=%d\n", g_scope_pid, g_allow_cnt,
-          g_allow_cnt ? g_allow_uids[0] : -1, tracer_explicit);
 
-    ptrace_spoof_install();
-    perf_spoof_install();
+    ptrace_switch(ptrace_pending);
+    perf_switch(perf_pending);
+    if (stealth_pending) stealth_ext_set(1);
+    if (maps_pending) stealth_ext_set_maps(1);
     tracer_hide_install();
-    if (stealth_pending) stealth_ext_install();
+
+    logki("bp-spoof: scope=%d allow_cnt=%d tracer=%d ptrace=%d perf=%d hide=%d maps=%d\n",
+          g_scope_pid, g_allow_cnt, tracer_explicit, ptrace_on, perf_on,
+          stealth_ext_state(), stealth_ext_maps_state());
 
     if (target_pid && target_addr) {
         rc = hwbp_install(target_pid, target_addr);
@@ -115,24 +154,51 @@ static long bp_spoof_module_init(const char *args, const char *event, void *__us
     return 0;
 }
 
+static int ctl_kv(const char *p, const char *key, int *out)
+{
+    int i = 0;
+    while (key[i]) {
+        if (p[i] != key[i]) return 0;
+        i++;
+    }
+    *out = (int)parse_num(p + i, 10);
+    return 1;
+}
+
 static long bp_spoof_ctl0(const char *ctl_args, char *__user out_msg, int outlen)
 {
-    char buf[128];
+    char buf[160];
+    const char *p = ctl_args;
+    int v;
     int n;
 
-    if (ctl_args && ctl_args[0] == 'h' && ctl_args[5] == '=') {
-        int on = ctl_args[6] == '0' ? 0 : 1;
-        stealth_ext_set(on);
+    while (p && *p) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        if (!*p) break;
+
+        if (ctl_kv(p, "hide=", &v)) stealth_ext_set(v);
+        else if (ctl_kv(p, "maps=", &v)) stealth_ext_set_maps(v);
+        else if (ctl_kv(p, "ptrace=", &v)) ptrace_switch(v);
+        else if (ctl_kv(p, "perf=", &v)) perf_switch(v);
+        else if (ctl_kv(p, "tracer=", &v)) tracer_hide_set(v);
+        else if (ctl_kv(p, "allow=", &v)) bp_allow_uid(v);
+        else if (ctl_kv(p, "scope=", &v)) bp_set_scope(v);
+
+        while (*p && *p != ' ' && *p != ',') p++;
     }
 
     n = snprintf(buf, sizeof(buf),
-                 "brps=%d wrps=%d dbgver=%d scope=%d allow=%d hide=%d",
-                 g_n_brps, g_n_wrps, g_dbg_ver,
-                 g_scope_pid, g_allow_cnt, stealth_ext_state());
+                 "brps=%d wrps=%d dbgver=%d scope=%d allow=%d tracer=%d ptrace=%d perf=%d hide=%d maps=%d",
+                 g_n_brps, g_n_wrps, g_dbg_ver, g_scope_pid, g_allow_cnt,
+                 tracer_explicit, ptrace_on, perf_on,
+                 stealth_ext_state(), stealth_ext_maps_state());
 
-    if (n > 0 && g_bp_ops.copy_to_user && outlen > 0) {
-        int len = n < outlen ? n : outlen;
-        g_bp_ops.copy_to_user(out_msg, buf, len);
+    if (n > 0) {
+        logki("bp-spoof: %s\n", buf);
+        if (g_bp_ops.copy_to_user && outlen > 0) {
+            int len = n < outlen ? n : outlen;
+            g_bp_ops.copy_to_user(out_msg, buf, len);
+        }
     }
     return 0;
 }
