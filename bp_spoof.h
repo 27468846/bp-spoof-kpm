@@ -75,4 +75,9 @@ void perf_spoof_uninstall(void);
 
 int hwbp_install(int pid, u64 addr);
 
+int stealth_ext_install(void);
+void stealth_ext_uninstall(void);
+void stealth_ext_set(int on);
+int stealth_ext_state(void);
+
 #endif
