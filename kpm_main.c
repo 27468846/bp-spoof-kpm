@@ -8,10 +8,10 @@
 #include "bp_spoof.h"
 
 KPM_NAME("bp-spoof");
-KPM_VERSION("1.3.2");
+KPM_VERSION("1.4.0");
 KPM_LICENSE("GPL");
 KPM_AUTHOR("xlin");
-KPM_DESCRIPTION("TracerPid-only stealth; syscall hooks opt-in via ptrace=/perf=/hide=");
+KPM_DESCRIPTION("TracerPid + HWBP spoof; drv hide on by default, ptrace/perf/hide/maps opt-in");
 
 static int target_pid;
 static u64 target_addr;
@@ -21,6 +21,7 @@ static int stealth_pending;
 static int maps_pending;
 static int ptrace_pending;
 static int perf_pending;
+static int drv_pending = 1;
 static int ptrace_on;
 static int perf_on;
 
@@ -115,6 +116,18 @@ static void parse_args(const char *args)
         } else if (token_eq(p, "tracer=", &off)) {
             tracer_explicit = (int)parse_num(p + off, 10);
             p += off;
+        } else if (token_eq(p, "drv=", &off)) {
+            drv_pending = (int)parse_num(p + off, 10);
+            p += off;
+        } else if (token_eq(p, "mods=", &off)) {
+            const char *q = p + off;
+
+            while (*q && *q != ' ' && *q != ',') {
+                drv_add_name(q);
+                while (*q && *q != '|' && *q != ' ' && *q != ',') q++;
+                if (*q == '|') q++;
+            }
+            p = q;
         } else {
             while (*p && *p != ' ' && *p != ',') p++;
         }
@@ -140,11 +153,13 @@ static long bp_spoof_module_init(const char *args, const char *event, void *__us
     perf_switch(perf_pending);
     if (stealth_pending) stealth_ext_set(1);
     if (maps_pending) stealth_ext_set_maps(1);
+    if (drv_pending) stealth_ext_set_drv(1);
     tracer_hide_install();
 
-    logki("bp-spoof: scope=%d allow_cnt=%d tracer=%d ptrace=%d perf=%d hide=%d maps=%d\n",
+    logki("bp-spoof: scope=%d allow_cnt=%d tracer=%d ptrace=%d perf=%d hide=%d maps=%d drv=%d mods=%d\n",
           g_scope_pid, g_allow_cnt, tracer_explicit, ptrace_on, perf_on,
-          stealth_ext_state(), stealth_ext_maps_state());
+          stealth_ext_state(), stealth_ext_maps_state(),
+          stealth_ext_drv_state(), drv_name_count());
 
     if (target_pid && target_addr) {
         rc = hwbp_install(target_pid, target_addr);
@@ -183,15 +198,17 @@ static long bp_spoof_ctl0(const char *ctl_args, char *__user out_msg, int outlen
         else if (ctl_kv(p, "tracer=", &v)) tracer_hide_set(v);
         else if (ctl_kv(p, "allow=", &v)) bp_allow_uid(v);
         else if (ctl_kv(p, "scope=", &v)) bp_set_scope(v);
+        else if (ctl_kv(p, "drv=", &v)) stealth_ext_set_drv(v);
 
         while (*p && *p != ' ' && *p != ',') p++;
     }
 
     n = snprintf(buf, sizeof(buf),
-                 "brps=%d wrps=%d dbgver=%d scope=%d allow=%d tracer=%d ptrace=%d perf=%d hide=%d maps=%d",
+                 "brps=%d wrps=%d dbgver=%d scope=%d allow=%d tracer=%d ptrace=%d perf=%d hide=%d maps=%d drv=%d mods=%d",
                  g_n_brps, g_n_wrps, g_dbg_ver, g_scope_pid, g_allow_cnt,
                  tracer_explicit, ptrace_on, perf_on,
-                 stealth_ext_state(), stealth_ext_maps_state());
+                 stealth_ext_state(), stealth_ext_maps_state(),
+                 stealth_ext_drv_state(), drv_name_count());
 
     if (n > 0) {
         logki("bp-spoof: %s\n", buf);
