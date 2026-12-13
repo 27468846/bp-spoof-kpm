@@ -21,7 +21,7 @@ CFLAGS := -nostdinc -Wall -Wno-unused-variable -Wno-unused-function \
           -fno-builtin -fno-tree-loop-distribute-patterns \
           $(INCLUDE_FLAGS)
 
-SRCS := bp_spoof.c ptrace_spoof.c perf_spoof.c tracerpid_hide.c stealth_hook_internal.c stealth_ext.c kpm_main.c
+SRCS := bp_spoof.c ptrace_spoof.c perf_spoof.c tracerpid_hide.c stealth_hook_internal.c stealth_ext.c drv_hide.c kpm_main.c
 OBJS := $(SRCS:.c=.o)
 
 .PHONY: all clean

@@ -81,5 +81,28 @@ void stealth_ext_set(int on);
 int stealth_ext_state(void);
 void stealth_ext_set_maps(int on);
 int stealth_ext_maps_state(void);
+void stealth_ext_set_drv(int on);
+int stealth_ext_drv_state(void);
+
+/* fd 视图类型（stealth_ext.c 打标，drv_hide.c 判定） */
+#define SE_KIND_NONE      0
+#define SE_KIND_MAPS      1
+#define SE_KIND_DIR_DEV   2
+#define SE_KIND_DIR_MOD   3
+#define SE_KIND_DIR_MISC  4
+#define SE_KIND_MODULES   5
+#define SE_KIND_KALLSYMS  6
+#define SE_KIND_PROC_MISC 7
+#define SE_KIND_DEVICES   8
+#define SE_KIND_KMSG      9
+
+/* drv_hide.c —— 驱动暴露面判定 */
+int drv_name_eq(const char *s, int len);
+int drv_path_hit(const char *path, int len);
+int drv_line_hit(int kind, const char *line, int len);
+int drv_entry_hit(const char *name, int len);
+int drv_add_name(const char *s);
+int drv_name_count(void);
+void drv_names_reset(void);
 
 #endif
